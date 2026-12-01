@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -11,14 +12,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import devices as devstore
+from . import draft as draftstore
 from . import history as histstore
 from .ble import EpdError, EpdManager
 from .retry import RetryTask
 
 FRONTEND_DIR = os.environ.get("EPD_FRONTEND_DIR", "/app/frontend")
 
-# 单次「连接 → 发送 → 断开」的上限，超过就当失败返回，让前端去重试
-IMAGE_TIMEOUT = float(os.environ.get("EPD_IMAGE_TIMEOUT", "180"))
+# 看门狗按「多久没有进展」判卡死，而不是死盯总耗时：弱信号下 MTU 会被压到 40，
+# 一帧七八百个分片传三四分钟是正常的，原来固定 180s 的总超时会把还在正常传的帧
+# 砍掉——断链后屏上就留下半截内容。
+STALL_TIMEOUT = float(os.environ.get("EPD_STALL_TIMEOUT", "60"))
+# 绝对上限，只防「一直有零星进展却永远传不完」的极端情况
+IMAGE_TIMEOUT = float(os.environ.get("EPD_IMAGE_TIMEOUT", "900"))
+# 后台轮询时，画面不完整（有分片没写进去）最多再重发几次
+DIRTY_FRAME_RETRIES = int(os.environ.get("EPD_DIRTY_RETRIES", "3"))
 
 _subscribers: "set[asyncio.Queue]" = set()
 
@@ -185,8 +193,21 @@ async def api_image(req: ImageReq):
         dev = devstore.get_device(address)
         name = (dev or {}).get("name") or address
 
+        # 有分片没写进去时画面是不完整的（缺的那几块还是旧内容）。后台没人盯着，
+        # 这种情况不能当成「成功」把轮询停掉，5 分钟后再整帧重发；但连续几次都补不
+        # 齐就说明不是偶发丢包了，留个日志、按现状收工，别无限轮询下去。
+        dirty_attempts = 0
+
         async def _retry_send():
-            await _send_once(planes, req.interleaved, req.mtu, address)
+            nonlocal dirty_attempts
+            res = await _send_once(planes, req.interleaved, req.mtu, address)
+            if not res.get("failed"):
+                return
+            dirty_attempts += 1
+            if dirty_attempts < DIRTY_FRAME_RETRIES:
+                raise EpdError(f"{res['failed']} 个分片没写进去，画面不完整")
+            manager.log(f"已连续 {dirty_attempts} 次有分片写入失败"
+                        f"（本次 {res['failed']} 块），停止自动轮询，请检查信号或重新发送")
 
         retry_task.start(address, name, _retry_send)
         manager.log(f"发送失败（{message}），已转入自动轮询，每 {int(retry_task.POLL_INTERVAL_S)}s 重试一次")
@@ -207,16 +228,38 @@ def _decode_planes(planes: List[Plane]) -> List[Dict[str, Any]]:
 
 async def _send_once(planes: List[Dict[str, Any]], interleaved: int,
                      mtu: Optional[int], address: Optional[str]) -> Dict[str, Any]:
-    # 兜底看门狗：BLE 层每笔写入都有超时，但连接/协商阶段仍可能被系统卡住，
-    # 这里给整个「连接 → 发送 → 断开」加个上限，避免请求永远挂着
-    try:
-        async with manager.session(address):
-            return await asyncio.wait_for(
-                manager.send_image(planes, interleaved, mtu),
-                timeout=IMAGE_TIMEOUT)
-    except asyncio.TimeoutError:
-        manager.log(f"发送超时：{IMAGE_TIMEOUT}s 内没有完成，已放弃本次传输")
-        raise HTTPException(504, f"发送超时（{IMAGE_TIMEOUT}s）")
+    """一次「连接 → 发送 → 等刷新 → 断开」。
+
+    连接是这次临时开的（auto）时，发完必须等面板刷完再断：刷新中途断链，部分固件
+    会给面板断电/进休眠，屏上就停在半截的灰色状态。手动连着再发的情况由前端自己
+    等（它那侧有倒计时提示），这里不重复等。
+    """
+    auto = not manager.connected
+    started = time.time()
+    async with manager.session(address):
+        task = asyncio.create_task(
+            manager.send_image(planes, interleaved, mtu, wait_refresh=auto))
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=1.0)
+                if task in done:
+                    return task.result()
+                idle = time.time() - max(manager.last_activity, started)
+                if idle > STALL_TIMEOUT:
+                    manager.log(f"传输停滞 {idle:.0f}s 没有进展，放弃本次发送")
+                    raise HTTPException(504, f"传输停滞 {idle:.0f}s，已放弃本次发送")
+                if time.time() - started > IMAGE_TIMEOUT:
+                    manager.log(f"发送超时：{IMAGE_TIMEOUT:.0f}s 内没有完成，已放弃本次传输")
+                    raise HTTPException(504, f"发送超时（{IMAGE_TIMEOUT:.0f}s）")
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
 
 
 # ---------- 自动轮询重试 ----------
@@ -293,6 +336,25 @@ async def api_history_delete(entry_id: str):
     if not histstore.delete_entry(entry_id):
         raise HTTPException(404, "版本不存在")
     return {"ok": True}
+
+
+# ---------- 暂存 ----------
+# 前端内容一变就以整份最新内容覆盖写入，服务端只留一份，不产生版本；
+# 打开页面时先还原它，误关页面/换浏览器都能接着改。
+
+@app.get("/api/draft")
+async def api_draft():
+    return {"draft": draftstore.get_draft()}
+
+
+@app.post("/api/draft")
+async def api_draft_save(payload: Dict[str, Any] = Body(...)):
+    return draftstore.save_draft(payload)
+
+
+@app.delete("/api/draft")
+async def api_draft_clear():
+    return {"ok": True, "cleared": draftstore.clear_draft()}
 
 
 # ---------- 日志 / 进度推送 ----------

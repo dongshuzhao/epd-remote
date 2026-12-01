@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional
@@ -34,6 +35,10 @@ WEAK_SIGNAL_MTU = 100    # 弱信号时的分片上限（对应约 98 字节/片
 POOR_SIGNAL_MTU = 40     # 极弱信号时更保守
 WEAK_SIGNAL_CHUNK_TIMEOUT = 8.0   # 弱信号时单片超时也放宽
 POOR_SIGNAL_CHUNK_TIMEOUT = 12.0
+# 下发 REFRESH 后控制器要跑 20~30s 的波形才把整屏刷完。刷新期间断开连接，部分
+# 固件会顺手给面板断电/进休眠，正好把刷新打断——屏上就停在半截的灰色状态。
+# 所以由后端临时连上来的这条路径（定时轮询、前端最后一次尝试）必须等刷完再断。
+REFRESH_WAIT = float(os.environ.get("EPD_REFRESH_WAIT", "30"))
 
 
 class EpdCmd:
@@ -86,6 +91,8 @@ class EpdManager:
         self._write_response_ok = True  # 写特征是否支持带确认的写入
         self.rssi: Optional[int] = None      # 连接时的信号强度，用来收紧弱信号下的传输参数
         self.chunk_timeout = CHUNK_TIMEOUT   # 按 rssi 调整过的单片超时
+        self.refresh_pending = False   # 已下发 REFRESH、面板还在刷
+        self.last_activity = 0.0       # 最近一次有进展的时间，给上层的停滞看门狗用
 
     # ---------- 事件 ----------
 
@@ -393,6 +400,8 @@ class EpdManager:
         payload = bytes([cmd]) + data
         if log:
             self.log(payload.hex(), "⇑")
+        # 记一次「有进展」：上层的停滞看门狗靠它区分「传得慢」和「卡死」
+        self.last_activity = time.time()
         # 特征不支持带确认写入时强制降级，否则会一直等不到 didWrite 回调
         response = response and self._write_response_ok
         try:
@@ -474,8 +483,14 @@ class EpdManager:
     # ---------- 图片传输 ----------
 
     async def send_image(self, planes: List[Dict[str, Any]],
-                         interleaved: int = 10, mtu: Optional[int] = None) -> Dict[str, Any]:
-        """planes: [{"step": "bw"|"red", "data": bytes}]，顺序即发送顺序。"""
+                         interleaved: int = 10, mtu: Optional[int] = None,
+                         wait_refresh: bool = False) -> Dict[str, Any]:
+        """planes: [{"step": "bw"|"red", "data": bytes}]，顺序即发送顺序。
+
+        wait_refresh=True：下发 REFRESH 后等面板刷完再返回。调用方若准备立刻断开
+        连接（后端临时连上来的场景），必须传 True，否则可能在刷新半路把链路撤掉，
+        屏上留下半截灰屏。
+        """
         if not planes:
             raise EpdError("没有要发送的图像数据")
         if self.busy:
@@ -483,6 +498,7 @@ class EpdManager:
 
         start = time.time()
         self.busy = True
+        self.refresh_pending = False
         self._status_event()
         failed = 0
         compressed = 0
@@ -511,7 +527,12 @@ class EpdManager:
                     self._status_event()
                     failed, compressed, original = await self._write_planes(
                         planes, interleaved)
+                # 先置标志再写：万一 REFRESH 的确认没等到，也可能已经发出去了，
+                # 这时更要保守地等一会儿，不能马上断链
+                self.refresh_pending = True
                 await self._write_locked(EpdCmd.REFRESH)
+                if wait_refresh:
+                    await self._await_refresh()
         finally:
             self.busy = False
             self._status_event()
@@ -527,6 +548,25 @@ class EpdManager:
         self._emit({"type": "progress", "step": "done", "current": 1, "total": 1,
                     "elapsed": elapsed, "ratio": ratio, "failed": failed})
         return {"elapsed": elapsed, "ratio": ratio, "failed": failed}
+
+    async def _await_refresh(self) -> None:
+        """等面板把这一帧刷完，再让调用方断开连接。
+
+        这段时间里 busy 一直是 True：清屏、改驱动、再发一帧这些操作都会被挡住，
+        免得在刷新中途给固件下命令（固件只会回 err=busy，还可能把波形打断）。
+        """
+        if not self.refresh_pending:
+            return
+        self.log(f"已下发刷新，等待屏幕刷完 {REFRESH_WAIT:.0f}s 后再断开连接")
+        deadline = time.monotonic() + REFRESH_WAIT
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(1.0, left))
+            self.last_activity = time.time()   # 等待期间不算「传输停滞」
+        self.refresh_pending = False
+        self.log("屏幕刷新等待结束")
 
     async def _write_planes(self, planes: List[Dict[str, Any]],
                             interleaved: int) -> tuple:

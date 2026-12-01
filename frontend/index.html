@@ -234,7 +234,7 @@
 		</div>
 		<div class="col">
 			<section class="card">
-				<h2 class="card-title">图像生成与发送 <span class="hint">生成与预览无需连接设备</span></h2>
+				<h2 class="card-title">图像生成与发送 <span class="hint">生成与预览无需连接设备</span><span class="hint right" id="draftInfo"></span></h2>
 				<div class="row hide" id="imageRow">
 					<div class="field grow">
 						<label for="imageFile">图片文件</label>
@@ -304,6 +304,7 @@
 					<button type="button" class="debug btn-icon-collapse" title="旋转画布" onclick="rotateCanvas()"><svg class="icon"><use href="#i-rotate" /></svg><span>旋转画布</span></button>
 					<button type="button" class="btn-icon-collapse" title="清除画布" onclick="clearCanvas()"><svg class="icon"><use href="#i-eraser" /></svg><span>清除画布</span></button>
 					<button id="tplRenderbutton" type="button" class="btn-icon-collapse" title="渲染到画布" onclick="renderCurrentTemplate()"><svg class="icon"><use href="#i-wand" /></svg><span id="tplRenderbuttonText">渲染到画布</span></button>
+					<button id="stashbutton" type="button" class="btn-icon-collapse" title="暂存到服务器（内容一改会自动暂存，只保留最新一份）" onclick="stashNow()"><svg class="icon"><use href="#i-save" /></svg><span>暂存</span></button>
 					<span class="flex-break" aria-hidden="true"></span>
 					<button id="sendimgbutton" type="button" class="primary" onclick="sendimg()"><svg class="icon"><use href="#i-send" /></svg>发送图片</button>
 				</div>

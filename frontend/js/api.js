@@ -3,8 +3,12 @@ const API = {
   // 请求超时：蓝牙操作再慢也不该让页面永远等下去（发图给足时间，其余指令也要盖住
   // 「临时连接+执行+断开」这一整套流程——后端 connect() 内部的扫描就要等到 25s，
   // 加上连接、写命令、断开的耗时，前端超时定太紧会在设备信号一般时先自己放弃）
+  //
+  // 发图这条特别长：弱信号下 MTU 会压到 40，一帧七八百个分片能传三四分钟，之后
+  // 后端还要等屏幕刷完（约 30s）才断开。后端自己的看门狗是「停滞 60s 就放弃」
+  // 加 900s 绝对上限，这里放宽到 16 分钟只是兜底，真正卡住时后端会先返回。
   timeoutFor(path) {
-    return path.includes('/api/image') ? 200000
+    return path.includes('/api/image') ? 960000
       : (path.includes('/api/scan') || path.includes('/api/connect') ? 60000 : 45000);
   },
 
@@ -71,6 +75,11 @@ const API = {
   saveDevice(device) { return API.request('/api/devices', 'POST', device); },
   deleteDevice(address) { return API.request(`/api/devices/${encodeURIComponent(address)}`, 'DELETE'); },
   setLastDevice(address) { return API.request('/api/devices/last', 'POST', { address }); },
+
+  // 暂存：服务端只保留最新一份，前端内容一改就覆盖写
+  getDraft() { return API.request('/api/draft'); },
+  saveDraft(draft) { return API.request('/api/draft', 'POST', draft); },
+  clearDraft() { return API.request('/api/draft', 'DELETE'); },
 
   listHistory(address) {
     return API.request(`/api/history?address=${encodeURIComponent(address || '')}`);

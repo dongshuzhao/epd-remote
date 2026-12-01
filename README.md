@@ -58,11 +58,13 @@ epdiy.cn 的模板功能无法照搬：模板是在它的服务端渲染的（`P
 
 - `frontend/js/epd-image.js` — 驱动/尺寸/调色板表、抖动、位面打包与解码、驱动专属变换（已与 epdiy.cn 原实现逐字节比对）
 - `frontend/js/templates.js` — 本地模板（待办事项、个人名片、设备标签、课程表），在画布上直接绘制，按画布尺寸等比缩放
-- `frontend/js/api.js` — 后端 REST + WebSocket 封装；`main.js` 里原来的 Web Bluetooth 调用全部换成 API 调用。每个请求都带 `AbortController` 超时（发图 200s、扫描/连接 60s、其余 30s），后端若被系统卡住页面不会无限等待；`/api/image` 服务端另有 `EPD_IMAGE_TIMEOUT`（默认 180s）看门狗
+- `frontend/js/api.js` — 后端 REST + WebSocket 封装；`main.js` 里原来的 Web Bluetooth 调用全部换成 API 调用。每个请求都带 `AbortController` 超时（发图 960s、扫描/连接 60s、其余 45s），后端若被系统卡住页面不会无限等待；`/api/image` 服务端另有看门狗：**停滞** `EPD_STALL_TIMEOUT`（默认 60s，传输期间一直没有进展才算卡死）加 `EPD_IMAGE_TIMEOUT`（默认 900s）绝对上限——弱信号下 MTU 会被压到 40、一帧七八百个分片传三四分钟是正常的，用固定总超时会砍掉还在正常传的帧
 - `backend/app/ble.py` — bleak 单连接管理器：扫描、连接、命令、图片分块（含 RLE）传输，`session()` 负责“按需连接、用完即断”（图片走前端分步编排，不用它）。连接后会调 `client._backend._acquire_mtu()` 取真实 ATT MTU——BlueZ 后端不调它的话 `mtu_size` 恒为 23（bleak 会打 "Using default MTU value" 警告），分片会退化成 18 字节，一帧 3 万字节要切近 1700 片、传 27 秒。每帧之前都会 INIT 一次，与验证过的上位机保持一致。连接时读写特征的 properties：只声明 `write-without-response` 的固件一律降级为无确认写入（否则 CoreBluetooth 等不到 `didWrite` 回调，数据其实发出去了、屏也闪了，请求却永远挂着），此时靠每 `interleaved` 个分片 `sleep(0.02)` 做流控。带确认的写入都有超时（命令 10s / 分片 5s），连续 3 个分片写失败就放弃整帧交给上层重试；订阅通知后等 0.3s 再下第一条命令
 - `backend/app/rle.py` — RLE 压缩的 Python 移植（已与 JS 实现逐字节比对一致）
 - `backend/app/devices.py` — 设备记忆（含 `last_address` 上次用的设备），存 `${EPD_DATA_DIR}/devices.json`
 - `backend/app/history.py` — 发送历史，按设备存 `${EPD_DATA_DIR}/history.json`，每台设备最多 50 条
+- `backend/app/draft.py` — 暂存：只保留最新一份编辑内容，存 `${EPD_DATA_DIR}/draft.json`（前端内容一改就覆盖写，打开页面时优先还原，不产生版本）
+- `backend/app/retry.py` — 前端重试失败后的后台轮询（内存态，5 分钟一次）。轮询里每次发送都由后端自己连、自己断，所以必须等屏幕刷完再断（`EPD_REFRESH_WAIT`，默认 30s）——刷新中途断链，部分固件会给面板断电，屏上就停在半截灰色；画面缺块（有分片没写进去）不算成功，会整帧重发，连续 `EPD_DIRTY_RETRIES`（默认 3）次仍缺块则停止轮询并留日志
 - `data/devices.json` — 设备记忆文件，可直接手工编辑
 - `docker-entrypoint.sh` — 容器启动时按需拉起 `dbus-daemon` + `bluetoothd`（用 D-Bus `ListNames`/`org.bluez` ping 判断是否已就绪，容器重启后会清掉残留的套接字与 pid 文件），最后 `exec` uvicorn
 

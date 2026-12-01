@@ -197,6 +197,8 @@ async function ensureTemplateRendered() {
 
 // 表单一改就重渲染，实现实时预览；输入时防抖，避免每敲一个字都重画整帧
 function scheduleLivePreview(delay = 250) {
+  // 改内容的同时把最新版本暂存到服务器（防抖更长，不吃键盘输入的性能）
+  scheduleDraftSave();
   if (livePreviewTimer) clearTimeout(livePreviewTimer);
   livePreviewTimer = setTimeout(() => {
     livePreviewTimer = null;
@@ -220,6 +222,166 @@ function clearTemplateVars() {
     input.value = '';
   });
   scheduleLivePreview(0);
+}
+
+// ---------------- 暂存 ----------------
+// 和历史版本不同：服务端只留最新一份，内容一变就整份覆盖写（防抖），不产生版本。
+// 打开页面时优先还原它——暂存的是「手上的活儿」，比历史版本更贴近当前状态。
+
+let draftReady = false;     // 首次还原完成前不回写，免得默认值把服务端暂存盖掉
+let draftSaveTimer = null;  // 自动暂存的防抖定时器
+let draftSaving = false;    // 正在写：内容连着变时不并发写，避免后发的先到
+let draftDirty = false;     // 写入期间又改过，写完补一次
+let draftUpdatedAt = '';    // 服务端最后一次写入的时间
+let draftSavedKey = '';     // 上次写进服务端的内容指纹，内容没变就不再写（拖亮度滑块等）
+
+function draftPayload() {
+  const name = el('templateSelect').value;
+  const tpl = findTemplate(name);
+  return {
+    template: name,
+    template_display: tpl ? tpl.display : (name === 'image' ? '图片' : '空白画布'),
+    vars: tpl ? currentTemplateVars() : {},
+    canvas_size: el('canvasSize').value,
+    color_mode: el('ditherMode').value,
+  };
+}
+
+// '2025-01-01T12:34:56' → '12:34:56'
+function draftTimeText() {
+  return String(draftUpdatedAt || '').split('T')[1] || '';
+}
+
+function renderDraftInfo() {
+  const info = el('draftInfo');
+  const time = draftTimeText();
+  if (info) info.textContent = time ? `已暂存 ${time}` : '';
+  const btn = el('stashbutton');
+  if (btn) {
+    btn.title = time
+      ? `暂存到服务器（上次暂存 ${time}，内容一改会自动暂存）`
+      : '暂存到服务器（内容一改会自动暂存，只保留最新一份）';
+  }
+}
+
+// 内容变更时调用：防抖后覆盖写一遍，只留最新一份
+function scheduleDraftSave(delay = 900) {
+  if (!draftReady) return;
+  if (draftSaveTimer) clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => {
+    draftSaveTimer = null;
+    saveDraft(false);
+  }, delay);
+}
+
+async function saveDraft(manual = false) {
+  if (!draftReady) return;
+  const payload = draftPayload();
+  const key = JSON.stringify(payload);
+  // 内容没变就不写（手动点「暂存」除外，那是用户在确认一次）
+  if (!manual && key === draftSavedKey) return;
+  if (draftSaving) {
+    draftDirty = true;
+    return;
+  }
+  draftSaving = true;
+  try {
+    const draft = await API.saveDraft(payload);
+    draftUpdatedAt = (draft && draft.updated_at) || '';
+    draftSavedKey = key;
+    renderDraftInfo();
+    if (manual) {
+      showStatus(`已暂存 ${draftTimeText()}`);
+      hideStatusLater();
+      addLog(`已暂存当前内容「${payload.template_display}」到服务器`);
+    }
+  } catch (e) {
+    addLog('暂存失败: ' + e.message);
+    if (manual) alert('暂存失败: ' + e.message);
+  } finally {
+    draftSaving = false;
+    if (draftDirty) {
+      draftDirty = false;
+      scheduleDraftSave(0);
+    }
+  }
+}
+
+// 「暂存」按钮：立即写一次（自动暂存是它有防抖的版本）
+function stashNow() {
+  if (!draftReady) {
+    alert('暂存还没准备好（正在还原上次内容），请稍候再试');
+    return;
+  }
+  if (draftSaveTimer) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  saveDraft(true);
+}
+
+// 页面关闭/切走时兜底补写一次：防抖还没到点就关页面的情况，
+// sendBeacon 不会随页面卸载被取消，能把手上的最新内容留下来。
+function flushDraftOnUnload() {
+  if (!draftReady) return;
+  if (draftSaveTimer) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  if (!navigator.sendBeacon) return;
+  try {
+    navigator.sendBeacon('/api/draft',
+      new Blob([JSON.stringify(draftPayload())], { type: 'application/json' }));
+  } catch (e) { /* 关页面途中失败就算了，下一次改动还会写 */ }
+}
+
+// 页面加载时把上次暂存整份还原到表单；返回是否还原成功
+async function restoreDraft() {
+  let draft = null;
+  try {
+    const data = await API.getDraft();
+    draft = data && data.draft;
+  } catch (e) {
+    addLog('读取暂存内容失败: ' + e.message);
+  }
+  if (!draft) {
+    draftReady = true;
+    return false;
+  }
+
+  draftUpdatedAt = draft.updated_at || '';
+  if (draft.color_mode) el('ditherMode').value = draft.color_mode;
+  if (draft.canvas_size
+    && [...el('canvasSize').options].some((o) => o.value === draft.canvas_size)) {
+    el('canvasSize').value = draft.canvas_size;
+    updateCanvasSize();
+  }
+
+  el('templateSelect').value = draft.template || '';
+  onTemplateChange();
+  const vars = draft.vars || {};
+  el('templateVars').querySelectorAll('input[data-var-name]').forEach((input) => {
+    input.value = vars[input.dataset.varName] || '';
+  });
+  // 上面几步会各自排一次实时预览，统一交给自己这次渲染
+  if (livePreviewTimer) {
+    clearTimeout(livePreviewTimer);
+    livePreviewTimer = null;
+  }
+
+  if (draft.template === 'image') {
+    addLog(`已恢复暂存内容（${draftTimeText()}）：图片文件本身不保存，请重新选择`);
+  } else if (findTemplate(draft.template)) {
+    await renderCurrentTemplate();
+    addLog(`已恢复暂存内容「${draft.template_display || draft.template}」（${draftTimeText()} 暂存）`);
+  } else {
+    addLog(`已恢复暂存内容（${draftTimeText()}）`);
+  }
+  draftReady = true;
+  // 刚还原回来的内容就是服务端已有的版本，别再写一遍
+  draftSavedKey = JSON.stringify(draftPayload());
+  renderDraftInfo();
+  return true;
 }
 
 // ---------------- 设备记忆 ----------------
@@ -989,7 +1151,10 @@ async function sendimg() {
       try {
         const res = await sendOnce(interleaved, mtu, address, prefix, isLastAttempt);
         if (res && res.auto_retry) {
-          // 转入后台轮询不算「发送成功」，不记历史，但也不再继续前端的重试循环
+          // 转入后台轮询：这次传输前端拿不到「成功」回执，但内容已经交给后端排队了，
+          // 版本照样记一条——否则列表里停在上一版，下次进来看着像根本没发过。
+          // 同一份内容反复重试不会刷版本（recordHistory 会跟最新一条比对去重）。
+          await recordHistory(address || deviceStatus.address || '');
           showStatus('已转入自动轮询，详见日志');
           hideStatusLater();
           return;
@@ -1198,6 +1363,7 @@ function updateCanvasSize() {
   canvas.height = selectedSize.height;
   applyPreviewZoom();
   updateImage();
+  scheduleDraftSave();  // 画布参数也是要一起暂存的内容
 }
 
 // 预览只按整数倍（放不下时用整数分之一）缩放，配合 image-rendering: pixelated
@@ -1389,12 +1555,14 @@ function convertDithering() {
 }
 
 function applyDither() {
+  scheduleDraftSave();  // 颜色模式变了也算内容变更
   cropManager.finishCrop(() => convertDithering());
 }
 
 function initEventHandlers() {
   el('mtusize').addEventListener('input', () => { mtuOverridden = true; });
   el('ditherAlg').addEventListener('change', () => { ditherAlgOverridden = true; });
+  window.addEventListener('pagehide', flushDraftOnUnload);
   // 「图像调整」是浮层，点空白处收起
   const adjust = el('adjustPanel');
   if (adjust) {
@@ -1497,8 +1665,9 @@ document.body.onload = async () => {
   ensureTemplateFonts();
   onTemplateChange();
   await refreshSavedDevices();
-  // 默认回到上次用过的设备，并把它最新的历史版本完整还原到右侧
-  await refreshHistory({ apply: true });
+  // 先还原服务器上的暂存（手上的活儿），没有暂存才回到该设备的最新历史版本
+  const draftRestored = await restoreDraft();
+  await refreshHistory({ apply: !draftRestored });
   renderRssi();
   try {
     applyStatus(await API.status());
