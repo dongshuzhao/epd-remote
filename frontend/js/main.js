@@ -62,6 +62,22 @@ function loadTemplateVars(tpl) {
   return vars;
 }
 
+// 标了 daily 的变量（如作业清单的日期）每次都取当天值：不管是本地存档、服务器暂存
+// 还是历史版本里带着的旧日期，一律覆盖成今天，省得每次进来手动改。
+function refreshDailyVars() {
+  const tpl = findTemplate(el('templateSelect').value);
+  if (!tpl) return;
+  const daily = {};
+  (tpl.variables || []).forEach((item) => {
+    if (item.daily) daily[item.name] = typeof item.value === 'function' ? item.value() : item.value;
+  });
+  const names = Object.keys(daily);
+  if (!names.length) return;
+  el('templateVars').querySelectorAll('input[data-var-name]').forEach((input) => {
+    if (names.includes(input.dataset.varName)) input.value = daily[input.dataset.varName] || '';
+  });
+}
+
 function initTemplates() {
   // 「图片」也作为一种模板类型，它的填写内容就是选文件
   const items = [{ value: '', label: '空白画布' }, { value: 'image', label: '图片' }]
@@ -117,6 +133,8 @@ function onTemplateChange() {
   container.classList.add('open');
   // 预览框不显示模板名，标题区只留给画笔/裁剪的操作提示
   setCanvasTitle('');
+  // 日期这类「每天刷新」的字段在这里就定下来，别让存档里的旧值带到预览里
+  refreshDailyVars();
   // 换模板等于内容变了，直接预览
   scheduleLivePreview(0);
 }
@@ -363,6 +381,8 @@ async function restoreDraft() {
   el('templateVars').querySelectorAll('input[data-var-name]').forEach((input) => {
     input.value = vars[input.dataset.varName] || '';
   });
+  // 暂存里带的可能是几天前的日期，这里再刷一次当天值
+  refreshDailyVars();
   // 上面几步会各自排一次实时预览，统一交给自己这次渲染
   if (livePreviewTimer) {
     clearTimeout(livePreviewTimer);
@@ -562,6 +582,8 @@ async function applyHistoryEntry(entry) {
   el('templateVars').querySelectorAll('input[data-var-name]').forEach((input) => {
     input.value = vars[input.dataset.varName] || '';
   });
+  // 历史版本里的日期是当时那天的，载入后仍用当天日期
+  refreshDailyVars();
 
   if (entry.template === 'image') {
     addLog(`历史版本「${historyLabel(entry)}」是直接发送的图片，图片本身没有保存，请重新选择文件`);

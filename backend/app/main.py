@@ -44,6 +44,22 @@ retry_task = RetryTask(emit)
 app = FastAPI(title="EPD 远程管理", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 
+@app.middleware("http")
+async def _no_stale_assets(request, call_next):
+    """静态资源一律回源校验。
+
+    不给 Cache-Control 时浏览器会按「启发式缓存」自己算一个保鲜期：main.js 这类
+    上次修改时间很久远的文件可能被直接用到过期为止、期间完全不回源。发版后就变成
+    新页面配旧 JS（新增的按钮点了没反应、功能悄悄不生效，而且看不出是缓存问题）。
+    这里统一 no-cache：文件没变时靠 ETag 走 304，代价很小。
+    """
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+
 @app.exception_handler(EpdError)
 async def _epd_error_handler(_request, exc: EpdError):
     return JSONResponse(status_code=400, content={"detail": str(exc)})

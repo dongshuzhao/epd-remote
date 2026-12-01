@@ -467,7 +467,8 @@ const EPD_TEMPLATES = [
     formColumns: 4,
     variables: [
       { name: 'title', label: '标题', value: '今日作业' },
-      { name: 'date', label: '日期', value: () => tplToday() },
+      // daily：每次打开页面都重新取当天日期，不用手动改（存档/暂存/历史里的旧日期都会被覆盖）
+      { name: 'date', label: '日期', value: () => tplToday(), daily: true },
       { name: 'footer', label: '页脚', value: '好好学习，天天向上', span: 2 },
       { name: 'chinese', label: '语文', value: '', span: 2 },
       { name: 'math', label: '数学', value: '', span: 2 },
