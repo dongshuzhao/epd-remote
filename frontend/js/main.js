@@ -1062,6 +1062,20 @@ async function waitConnected(timeout = CONNECT_WAIT) {
   throw new Error(`等待「已连接」状态超时（${timeout / 1000}s）`);
 }
 
+// 发送前把画布刷成表单里的最新内容。
+// 只有画布确实过期（表单改过、还没重渲染）时才重渲染：重渲染会清掉用户在画布上
+// 手动涂画的内容，表单没动过就没必要把画布推倒重来。
+// 图片/空白画布这种没有模板的情况保持原样（各自有自己的载入逻辑）。
+async function renderBeforeSend() {
+  const tpl = findTemplate(el('templateSelect').value);
+  if (tpl && lastRenderKey === templateRenderKey()) {
+    addLog('画布已是最新，保留手动涂画的内容直接发送');
+    return;
+  }
+  addLog('发送前重新渲染画布');
+  await renderCurrentTemplate({ silent: true });
+}
+
 // 一次发送尝试：完全复刻手动路径
 // 连接 → 等「已连接」状态 → 稍等片刻 → 重新渲染 → 发送 → 等屏幕刷完 → 断开
 //
@@ -1075,7 +1089,7 @@ async function sendOnce(interleaved, mtu, address, prefix, autoRetry = false) {
   if (autoRetry) {
     showStatus(`${prefix}最后一次尝试，交给后端处理…`);
     addLog(`发送图片：最后一次尝试，若仍失败将转入自动轮询（目标 ${address}）`);
-    await renderCurrentTemplate({ silent: true });
+    await renderBeforeSend();
     const planes = generatePlanes(true);
     if (planes === null) throw new Error('图像数据生成失败');
     const res = await API.sendImage(planes, interleaved, mtu, address, true);
@@ -1101,9 +1115,8 @@ async function sendOnce(interleaved, mtu, address, prefix, autoRetry = false) {
     await sleep(CONNECT_SETTLE);
   }
   try {
-    // 发送前重新渲染一次，保证发出去的就是表单里最新的内容
-    addLog('发送前重新渲染画布');
-    await renderCurrentTemplate({ silent: true });
+    // 发送前确认画布内容是最新的（手势涂画过的画布不会被无谓地重渲染掉）
+    await renderBeforeSend();
     const planes = generatePlanes(true);
     if (planes === null) throw new Error('图像数据生成失败');
     showStatus(`${prefix}准备发送 ${totalBytesText(planes)}…`);
